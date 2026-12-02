@@ -41,7 +41,28 @@ linttrap-cli rules                      where your own rules file lives
 linttrap-cli locate                     ask the tools again where their caches are
 linttrap-cli unknown --copy             large folders no rule covers, as a question for Claude
 linttrap-cli rules check reply.md       what the rules in Claude's reply would do here (--add to keep them)
+linttrap-cli worktrees C:\Github        merged git worktrees under C:\Github (add --yes to remove them)
 ```
+
+## Merged git worktrees
+
+`linttrap-cli worktrees [FOLDER...]` looks for git repos under the folders (default: the current one, 4 levels
+down; `--depth N`) and lists their worktrees. A worktree is planned for removal when its branch is merged into the
+default branch, or when a merged GitHub pull request holds its current commit (so squash merges count too). That
+needs the GitHub CLI, installed and signed in (`winget install GitHub.cli`, `gh auth login`); without it LintTrap
+stops and says so. `--no-gh` counts only local merges instead.
+
+It never plans the repo's own folder, or a worktree that is locked, detached, has uncommitted or untracked
+changes, or has nothing committed on its branch yet. Ignored files go with a removed worktree, so a merged
+worktree that holds ignored files other than build and dependency folders (`.env`, `.vscode/`, local settings)
+is kept and those files are named; `--include-ignored` removes it anyway. To keep a worktree for good, run
+`git worktree lock` on it. With `--yes` it runs `git worktree remove` on each; branches are kept. Git refuses worktrees with submodules
+unless forced, so for those LintTrap first checks each submodule itself (no changes, no commits that are on no
+remote, ignored files named like the rest) and only then adds `--force`.
+
+In the GUI, **Git worktrees** in the top bar opens the same search in a window. It remembers your folders, ticks
+the merged worktrees, and leaves the ones holding ignored files unticked with those files named, for you to tick
+if they can go. Before removing, it checks each worktree again and keeps any that changed since the search.
 
 ## Rules
 

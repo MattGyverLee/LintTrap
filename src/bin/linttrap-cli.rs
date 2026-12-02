@@ -25,7 +25,12 @@ fn usage() -> ! {
              Describe large folders no rule covers, as a question for Claude (default 200 MB, 20 folders)\n  \
          linttrap-cli rules check FILE [--add]\n      \
              Show what the rules in FILE (e.g. Claude's saved reply; - reads stdin) would do here.\n      \
-             --add appends them to your rules file.\n"
+             --add appends them to your rules file.\n  \
+         linttrap-cli worktrees [FOLDER...] [--depth N] [--no-gh] [--include-ignored] [--yes]\n      \
+             Find git worktrees under the folders (default: this one, 4 levels down) whose branch is\n      \
+             merged into main or whose GitHub pull request is merged (needs gh, signed in). Worktrees with\n      \
+             ignored files that are not build output are kept unless --include-ignored. Without --yes it\n      \
+             only shows the plan; with --yes it runs 'git worktree remove' on each. Branches are kept.\n"
     );
     std::process::exit(2);
 }
@@ -179,7 +184,9 @@ fn main() {
     let Some(cmd) = args.first() else { usage() };
     let mut root = PathBuf::from("C:\\");
     let mut min_mb: Option<u64> = None;
-    let mut depth = 6usize;
+    let mut depth: Option<usize> = None;
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let (mut no_gh, mut include_ignored) = (false, false);
     let (mut show_all, mut yes, mut include_review) = (false, false, false);
     let (mut copy, mut add) = (false, false);
     let mut limit = 20usize;
@@ -189,7 +196,9 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--min-mb" => { i += 1; min_mb = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())); }
-            "--depth" => { i += 1; depth = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()); }
+            "--depth" => { i += 1; depth = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())); }
+            "--no-gh" => no_gh = true,
+            "--include-ignored" => include_ignored = true,
             "--all" => show_all = true,
             "--yes" => yes = true,
             "--include-review" => include_review = true,
@@ -198,7 +207,7 @@ fn main() {
             "--limit" => { i += 1; limit = args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()); }
             "--report" => { i += 1; report = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage()))); }
             "--rules" => { i += 1; only = Some(args.get(i).unwrap_or_else(|| usage()).split(',').map(|s| s.trim().to_string()).collect()); }
-            s if !s.starts_with("--") => root = PathBuf::from(s),
+            s if !s.starts_with("--") => { root = PathBuf::from(s); folders.push(PathBuf::from(s)); }
             _ => usage(),
         }
         i += 1;
@@ -218,7 +227,7 @@ fn main() {
                 t.links,
                 t.placeholders
             );
-            print_tree(&t, 0, 0, depth, min_mb.unwrap_or(500) * 1024 * 1024);
+            print_tree(&t, 0, 0, depth.unwrap_or(6), min_mb.unwrap_or(500) * 1024 * 1024);
         }
         "json" => {
             let prog = Progress::default();
@@ -235,7 +244,7 @@ fn main() {
                 t.links,
                 t.placeholders
             ));
-            write_json(&t, 0, 0, depth, min, &mut out);
+            write_json(&t, 0, 0, depth.unwrap_or(6), min, &mut out);
             out.push('}');
             println!("{out}");
             eprintln!("[OK] {} total, scan {:.1}s", human(t.nodes[0].size), t.elapsed.as_secs_f64());
@@ -347,8 +356,87 @@ fn main() {
                 let _ = std::fs::write(path, out);
             }
         }
+        "worktrees" => {
+            if folders.is_empty() {
+                folders.push(std::env::current_dir().unwrap_or_else(|_| usage()));
+            }
+            run_worktrees(&folders, depth.unwrap_or(4), !no_gh, include_ignored, yes);
+        }
         _ => usage(),
     }
+}
+
+/// Find merged git worktrees under `folders` and, with `yes`, remove them with git.
+fn run_worktrees(folders: &[PathBuf], depth: usize, use_gh: bool, include_ignored: bool, yes: bool) {
+    use linttrap::worktrees;
+    if !sys::on_path("git") {
+        eprintln!("[ERROR] git is not on PATH.");
+        std::process::exit(1);
+    }
+    if use_gh {
+        if let Err(e) = worktrees::gh_ready() {
+            eprintln!("[ERROR] {e}");
+            eprintln!("[INFO] Or add --no-gh to check only local merges (squash-merged branches are then missed).");
+            std::process::exit(1);
+        }
+    } else {
+        eprintln!("[INFO] Not asking GitHub about pull requests: only branches merged into the default branch count, so squash-merged ones are missed.");
+    }
+    for f in folders {
+        eprintln!("[INFO] Looking for git repos under {} ({depth} levels down) ...", f.display());
+    }
+    let all = worktrees::find(folders, depth, use_gh, &|repo, i, n| eprintln!("[INFO] {}/{n} {}", i + 1, repo.display()));
+    let guard = linttrap::safety::Guard::detect();
+    let (mut held, mut planned_bytes) = (0usize, 0u64);
+    let mut plan = Vec::new();
+    for (repo, n) in &all.notes {
+        println!("[NOTE] {}: {n}", repo.display());
+    }
+    for w in &all.worktrees {
+        let branch = w.branch.clone().unwrap_or_else(|| "-".into());
+        // Ignored files go with the worktree. Build output may go; anything else holds the worktree back
+        // unless --include-ignored is given.
+        let other = w.personal_ignored();
+        match &w.verdict {
+            Ok(how) if other.is_empty() || include_ignored => {
+                planned_bytes += w.bytes;
+                println!("[PLAN] {:>10}  {}  ({branch}: {how})", human(w.bytes), w.path.display());
+                if !other.is_empty() {
+                    println!("{:>18}[NOTE] Also deletes these ignored files: {}", "", other.join(", "));
+                }
+                if w.rebuilt_count() > 0 {
+                    println!("{:>18}[INFO] and {} ignored build or dependency folders (node_modules, dist, ...)", "", w.rebuilt_count());
+                }
+                plan.push(w);
+            }
+            Ok(how) => {
+                held += 1;
+                println!("[SKIP] {}  ({branch}: {how}, but it holds ignored files that are not build output)", w.path.display());
+                println!("{:>18}[NOTE] {}", "", other.join(", "));
+            }
+            Err(why) => println!("[SKIP] {}  ({branch}: {why})", w.path.display()),
+        }
+    }
+    println!();
+    println!("[INFO] {} repos, {} worktrees besides the repos' own folders, {} planned ({}).", all.repos, all.worktrees.len(), plan.len(), human(planned_bytes));
+    if held > 0 {
+        println!("[INFO] {held} merged worktrees were kept for their ignored files. Move anything you want out of them, or add --include-ignored to remove them anyway.");
+    }
+    if plan.is_empty() {
+        return;
+    }
+    if !yes {
+        println!("[INFO] Dry run. Add --yes to remove the planned worktrees with 'git worktree remove'. Their branches are kept.");
+        return;
+    }
+    let mut failed = 0;
+    for w in &plan {
+        match worktrees::remove(w, &guard) {
+            Ok(()) => println!("[DONE] Removed {}", w.path.display()),
+            Err(e) => { failed += 1; println!("[WARN] Kept {}: {e}", w.path.display()); }
+        }
+    }
+    println!("[OK] Removed {} worktrees{}.", plan.len() - failed, if failed > 0 { format!(", {failed} could not be removed") } else { String::new() });
 }
 
 fn json_str(s: &str) -> String {

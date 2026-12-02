@@ -8,3 +8,4 @@ pub mod scan;
 pub mod suggest;
 pub mod sys;
 pub mod treemap;
+pub mod worktrees;

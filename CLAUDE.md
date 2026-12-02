@@ -32,7 +32,7 @@ yourself instead of the copy-and-paste loop in the README:
    `rules check FILE --add` appends them to the user's `rules.toml`. Don't add without a yes.
 
 Never run `linttrap-cli clean --yes` or click Clean unless the user asks for that specific clean: deletes are
-permanent.
+permanent. The same goes for `linttrap-cli worktrees --yes`: show the dry run and let the user choose.
 
 A rule that would hold on any PC (no machine-specific paths, a well-known program) can go into
 `rules/default_rules.toml` instead, without the `my-` prefix. Offer it; don't do it unasked.

@@ -98,6 +98,12 @@ impl Guard {
             Some(rel) if !rel.as_os_str().is_empty() => {}
             _ => return Err(format!("not inside the rule's folder {}", base.display())),
         }
+        self.check_folder(path)
+    }
+
+    /// Ok if the folder `path` may be deleted at all: not near a drive root, not holding a protected
+    /// folder, and not in or around a cloud-synced folder.
+    pub fn check_folder(&self, path: &Path) -> Result<(), String> {
         let depth = path.components().filter(|c| matches!(c, Component::Normal(_))).count();
         if depth < 2 {
             return Err("too close to the drive root".into());

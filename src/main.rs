@@ -10,6 +10,7 @@ use linttrap::scan::{self, human, Kind, Progress, Tree};
 use linttrap::suggest;
 use linttrap::sys;
 use linttrap::treemap::{self, Cell, HEADER};
+use linttrap::worktrees;
 use eframe::egui::{self, Align, Align2, Color32, FontId, Id, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -158,6 +159,296 @@ enum UiAction {
     Suggest(String),
 }
 
+/// The "Merged git worktrees" window.
+struct Worktrees {
+    open: bool,
+    /// Folders to look in, one per line; remembered in worktree-folders.txt next to rules.toml.
+    folders: String,
+    use_gh: bool,
+    /// What the running job is doing, and the job: a search, or a removal.
+    status: Arc<std::sync::Mutex<String>>,
+    find_job: Option<JoinHandle<Result<worktrees::Found, String>>>,
+    remove_job: Option<JoinHandle<Vec<(PathBuf, Result<(), String>)>>>,
+    found: Option<worktrees::Found>,
+    ticked: HashSet<PathBuf>,
+    confirm: bool,
+    message: Option<String>,
+}
+
+impl Worktrees {
+    fn folders_file() -> PathBuf {
+        rules::user_rules_path().with_file_name("worktree-folders.txt")
+    }
+
+    fn new() -> Worktrees {
+        Worktrees {
+            open: false,
+            folders: std::fs::read_to_string(Self::folders_file()).unwrap_or_default().trim().to_string(),
+            use_gh: true,
+            status: Arc::new(std::sync::Mutex::new(String::new())),
+            find_job: None,
+            remove_job: None,
+            found: None,
+            ticked: HashSet::new(),
+            confirm: false,
+            message: None,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.find_job.is_some() || self.remove_job.is_some()
+    }
+
+    fn set_status(status: &std::sync::Mutex<String>, s: String) {
+        if let Ok(mut g) = status.lock() {
+            *g = s;
+        }
+    }
+
+    fn start_find(&mut self, ctx: &egui::Context) {
+        let folders: Vec<PathBuf> = self.folders.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect();
+        if folders.is_empty() {
+            self.message = Some("Add a folder that holds your git repos, e.g. C:\\Github.".into());
+            return;
+        }
+        if let Some(f) = folders.iter().find(|f| !f.is_dir()) {
+            self.message = Some(format!("[WARN] {} is not a folder.", f.display()));
+            return;
+        }
+        let _ = rules::ensure_user_rules_file();
+        let _ = std::fs::write(Self::folders_file(), self.folders.trim());
+        let (use_gh, status, ctx) = (self.use_gh, self.status.clone(), ctx.clone());
+        Self::set_status(&status, "Looking for git repos ...".into());
+        self.message = None;
+        self.find_job = Some(std::thread::spawn(move || {
+            if !sys::on_path("git") {
+                return Err("git is not installed (not on PATH).".into());
+            }
+            if use_gh {
+                worktrees::gh_ready().map_err(|e| format!("{e} Or untick \"Ask GitHub\" to check only local merges."))?;
+            }
+            let found = worktrees::find(&folders, 4, use_gh, &|repo, i, n| {
+                Self::set_status(&status, format!("Checking repo {} of {n}: {}", i + 1, repo.display()));
+                ctx.request_repaint();
+            });
+            ctx.request_repaint();
+            Ok(found)
+        }));
+    }
+
+    fn start_remove(&mut self, ctx: &egui::Context) {
+        let Some(found) = &self.found else { return };
+        let chosen: Vec<worktrees::Worktree> = found.worktrees.iter().filter(|w| self.ticked.contains(&w.path) && w.verdict.is_ok()).cloned().collect();
+        let (status, ctx) = (self.status.clone(), ctx.clone());
+        self.message = None;
+        self.remove_job = Some(std::thread::spawn(move || {
+            let guard = Guard::detect();
+            let n = chosen.len();
+            let out = chosen
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    Self::set_status(&status, format!("Removing {} of {n}: {}", i + 1, w.path.display()));
+                    ctx.request_repaint();
+                    (w.path.clone(), worktrees::remove(w, &guard))
+                })
+                .collect();
+            ctx.request_repaint();
+            out
+        }));
+    }
+
+    /// Collect finished jobs. True when worktrees were removed (the drive's numbers changed).
+    fn poll(&mut self) -> bool {
+        if self.find_job.as_ref().is_some_and(|h| h.is_finished()) {
+            match self.find_job.take().unwrap().join() {
+                Ok(Ok(found)) => {
+                    self.ticked = found.worktrees.iter().filter(|w| w.planned()).map(|w| w.path.clone()).collect();
+                    self.found = Some(found);
+                }
+                Ok(Err(e)) => self.message = Some(format!("[ERROR] {e}")),
+                Err(_) => self.message = Some("[ERROR] The search stopped unexpectedly.".into()),
+            }
+        }
+        if self.remove_job.as_ref().is_some_and(|h| h.is_finished()) {
+            let results = self.remove_job.take().unwrap().join().unwrap_or_default();
+            let (ok, failed): (Vec<_>, Vec<_>) = results.into_iter().partition(|(_, r)| r.is_ok());
+            let freed: u64 = self.found.as_ref().map(|f| f.worktrees.iter().filter(|w| ok.iter().any(|(p, _)| p == &w.path)).map(|w| w.bytes).sum()).unwrap_or(0);
+            let mut msg = format!("Removed {} worktrees, about {} freed. Their branches are kept.", ok.len(), human(freed));
+            for (p, e) in &failed {
+                if let Err(e) = e {
+                    msg.push_str(&format!("\n[WARN] Kept {}: {e}", p.display()));
+                }
+            }
+            self.message = Some(msg);
+            if let Some(f) = &mut self.found {
+                f.worktrees.retain(|w| !ok.iter().any(|(p, _)| p == &w.path));
+            }
+            for (p, _) in &ok {
+                self.ticked.remove(p);
+            }
+            return !ok.is_empty();
+        }
+        false
+    }
+
+    fn window(&mut self, ctx: &egui::Context) {
+        if !self.open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Merged git worktrees").open(&mut open).default_size([860.0, 620.0]).show(ctx, |ui| self.contents(ui));
+        self.open = open;
+        self.confirm_dialog(ctx);
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui) {
+        let dark = ui.visuals().dark_mode;
+        let (weak, warn, good) = (pal(dark).weak, safety_colors(Safety::Review, dark).0, safety_colors(Safety::Safe, dark).0);
+        let busy = self.busy();
+        ui.label("Finds git worktrees whose branch is merged into the default branch, or whose GitHub pull request is merged, and removes them with 'git worktree remove'. Branches are kept.");
+        ui.add_space(4.0);
+        ui.label("Folders that hold your repos (one per line, searched 4 levels down):");
+        ui.add_enabled(!busy, egui::TextEdit::multiline(&mut self.folders).desired_rows(2).desired_width(f32::INFINITY).hint_text("C:\\Github"));
+        ui.horizontal(|ui| {
+            ui.add_enabled(!busy, egui::Checkbox::new(&mut self.use_gh, "Ask GitHub about merged pull requests"))
+                .on_hover_text("Catches squash merges. Needs the GitHub CLI (gh), signed in.");
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Find").strong())).clicked() {
+                self.start_find(ui.ctx());
+            }
+        });
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(self.status.lock().map(|s| s.clone()).unwrap_or_default());
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        if let Some(m) = &self.message {
+            let c = if m.starts_with("[ERROR]") || m.starts_with("[WARN]") { warn } else { good };
+            ui.label(RichText::new(m).color(c));
+        }
+        let Some(found) = &self.found else { return };
+        ui.separator();
+
+        let (merged, kept): (Vec<&worktrees::Worktree>, Vec<&worktrees::Worktree>) = found.worktrees.iter().partition(|w| w.verdict.is_ok());
+        let chosen: Vec<&&worktrees::Worktree> = merged.iter().filter(|w| self.ticked.contains(&w.path)).collect();
+        let chosen_bytes: u64 = chosen.iter().map(|w| w.bytes).sum();
+        ui.label(format!("{} repos, {} worktrees besides the repos' own folders: {} merged, {} kept.", found.repos, found.worktrees.len(), merged.len(), kept.len()));
+        for (repo, n) in &found.notes {
+            ui.label(RichText::new(format!("[NOTE] {}: {n}", repo.display())).small().color(weak));
+        }
+        let mut toggles: Vec<PathBuf> = Vec::new();
+        let mut reveal: Option<PathBuf> = None;
+        egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).auto_shrink([false, false]).show(ui, |ui| {
+            if merged.is_empty() {
+                ui.label(RichText::new("No merged worktrees.").color(weak));
+            }
+            for w in &merged {
+                let personal = w.personal_ignored();
+                ui.horizontal(|ui| {
+                    let mut on = self.ticked.contains(&w.path);
+                    if ui.add_enabled(!busy, egui::Checkbox::without_text(&mut on)).changed() {
+                        toggles.push(w.path.clone());
+                    }
+                    ui.label(RichText::new(format!("{:>9}", human(w.bytes))).monospace());
+                    if ui.link(w.path.display().to_string()).on_hover_text("Open the folder").clicked() {
+                        reveal = Some(w.path.clone());
+                    }
+                    let how = w.verdict.as_deref().unwrap_or_default();
+                    ui.label(RichText::new(format!("{}: {how}", w.branch.as_deref().unwrap_or("-"))).color(weak));
+                });
+                ui.indent(("wt-ignored", &w.path), |ui| {
+                    if !personal.is_empty() {
+                        ui.label(RichText::new(format!("Also deletes these ignored files: {}", personal.join(", "))).small().color(warn))
+                            .on_hover_text("Not ticked at first because of these. Move anything you want out of the folder, or tick it to remove them too.");
+                    }
+                    if w.rebuilt_count() > 0 {
+                        ui.label(RichText::new(format!("and {} ignored build or dependency folders (node_modules, dist, ...)", w.rebuilt_count())).small().color(weak));
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(format!("Kept ({})", kept.len())).id_salt("wt-kept").show(ui, |ui| {
+                for w in &kept {
+                    let why = w.verdict.as_ref().err().cloned().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        if ui.link(w.path.display().to_string()).on_hover_text("Open the folder").clicked() {
+                            reveal = Some(w.path.clone());
+                        }
+                        ui.label(RichText::new(format!("{}: {why}", w.branch.as_deref().unwrap_or("-"))).color(weak));
+                    });
+                }
+            });
+        });
+        ui.separator();
+        let n = chosen.len();
+        let label = format!("Remove {n} worktrees ({})", human(chosen_bytes));
+        if ui.add_enabled(n > 0 && !busy, egui::Button::new(RichText::new(label).strong())).clicked() {
+            self.confirm = true;
+        }
+        for p in toggles {
+            if !self.ticked.remove(&p) {
+                self.ticked.insert(p);
+            }
+        }
+        if let Some(p) = reveal {
+            sys::reveal(&p);
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.confirm {
+            return;
+        }
+        let Some(found) = &self.found else {
+            self.confirm = false;
+            return;
+        };
+        let chosen: Vec<&worktrees::Worktree> = found.worktrees.iter().filter(|w| self.ticked.contains(&w.path) && w.verdict.is_ok()).collect();
+        let total: u64 = chosen.iter().map(|w| w.bytes).sum();
+        let personal: Vec<String> = chosen.iter().flat_map(|w| w.personal_ignored().into_iter().map(|p| format!("{}\\{p}", w.path.display()))).collect();
+        let (mut go, mut cancel) = (false, false);
+        let modal = egui::Modal::new(Id::unique("confirm-worktrees")).show(ctx, |ui| {
+            ui.set_width(600.0);
+            ui.label(RichText::new(format!("Remove {} worktrees ({})?", chosen.len(), human(total))).size(18.0).strong());
+            ui.label("Each is removed with 'git worktree remove'; its branch and commits are kept. LintTrap checks each one again first and keeps any that changed since the search.");
+            if !personal.is_empty() {
+                ui.label(RichText::new("These ignored files are deleted too:").strong().color(safety_colors(Safety::Review, ui.visuals().dark_mode).0));
+                egui::ScrollArea::vertical().id_salt("wt-personal").max_height(160.0).show(ui, |ui| {
+                    for p in &personal {
+                        ui.label(RichText::new(p).monospace().small());
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().id_salt("wt-chosen").max_height(240.0).show(ui, |ui| {
+                for w in &chosen {
+                    ui.label(RichText::new(format!("{:>9}  {}", human(w.bytes), w.path.display())).monospace());
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Remove").strong()).clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if go {
+            self.confirm = false;
+            self.start_remove(ctx);
+        } else if cancel {
+            self.confirm = false;
+        }
+    }
+}
+
 /// One of the user's rules, ready to send back as a GitHub issue.
 struct Suggestion {
     title: String,
@@ -207,6 +498,7 @@ struct App {
     /// Ids of the built-in rules: the user's other rules can be suggested for the built-in list.
     builtin: HashSet<String>,
     suggestion: Option<Suggestion>,
+    worktrees: Worktrees,
 }
 
 impl App {
@@ -248,6 +540,7 @@ impl App {
             ask_text: None,
             builtin: rules::builtin_ids().into_iter().collect(),
             suggestion: None,
+            worktrees: Worktrees::new(),
         };
         app.start_scan(PathBuf::from(start), ctx);
         app.start_rules(ctx);
@@ -534,6 +827,9 @@ impl App {
                     ui.label(RichText::new("Administrator").color(safety_colors(Safety::Safe, ui.visuals().dark_mode).0));
                 } else if ui.button("Restart as administrator").on_hover_text("Needed to read and clean Windows folders").clicked() && sys::relaunch_as_admin() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Git worktrees").on_hover_text("Find and remove git worktrees whose branch is merged").clicked() {
+                    self.worktrees.open = !self.worktrees.open;
                 }
                 if ui.button("Edit rules").on_hover_text("Opens your rules folder").clicked() {
                     if let Ok(p) = rules::ensure_user_rules_file() {
@@ -1202,5 +1498,10 @@ impl eframe::App for App {
         self.run_dialog(&ctx);
         self.ask_dialog(&ctx);
         self.suggest_dialog(&ctx);
+        if self.worktrees.poll() {
+            self.map_stale = true;
+            self.drives = sys::drives();
+        }
+        self.worktrees.window(&ctx);
     }
 }

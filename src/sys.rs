@@ -174,6 +174,28 @@ pub fn output_hidden(program: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Run a program directly in `dir` (no shell, no window, no prompts). Ok with standard output on exit
+/// code 0, otherwise Err with the last line it printed.
+pub fn run_in(dir: &std::path::Path, program: &str, args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let err = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    Err(format!("exit code {}: {}", out.status.code().unwrap_or(-1), last.chars().take(200).collect::<String>()))
+}
+
 fn run_hidden_output(command: &str, timeout: std::time::Duration) -> Result<std::process::Output, String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
